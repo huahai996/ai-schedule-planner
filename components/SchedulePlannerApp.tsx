@@ -2,15 +2,17 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { HeaderBar } from '@/components/HeaderBar';
+import { HeaderBar, type AppViewMode } from '@/components/HeaderBar';
 import { TimelineView } from '@/components/TimelineView';
 import { MonthView } from '@/components/MonthView';
+import { HealthView } from '@/components/HealthView';
 import { DailyDiaryBox } from '@/components/DailyDiaryBox';
 import { TimeStatsCard } from '@/components/TimeStatsCard';
 import { FloatingInputBar } from '@/components/FloatingInputBar';
 import { SettingsModal } from '@/components/SettingsModal';
 import { TaskModal } from '@/components/TaskModal';
 import type {
+  AIScheduleOperation,
   AIScheduleResponse,
   DailyDiary,
   DiaryMood,
@@ -18,6 +20,15 @@ import type {
   UserPreferences,
 } from '@/types/schedule';
 import { DEFAULT_PREFERENCES } from '@/types/schedule';
+import type {
+  AIHealthResponse,
+  FoodEntry,
+  HealthChatMessage,
+  HealthData,
+  HealthProfile,
+  WorkoutEntry,
+} from '@/types/health';
+import { DEFAULT_HEALTH_DATA } from '@/types/health';
 import {
   STORAGE_KEYS,
   applyOperations,
@@ -32,6 +43,11 @@ import {
   saveToStorage,
   timeToMinutes,
 } from '@/lib/schedule-utils';
+import {
+  applyHealthOperations,
+  loadHealthData,
+  saveHealthData,
+} from '@/lib/health-utils';
 
 function getLocalCurrentTimeLabel(): string {
   const now = new Date();
@@ -43,14 +59,17 @@ function getLocalCurrentTimeLabel(): string {
 
 export function SchedulePlannerApp() {
   const [hydrated, setHydrated] = useState(false);
-  const [viewMode, setViewMode] = useState<'day' | 'month'>('day');
+  const [viewMode, setViewMode] = useState<AppViewMode>('day');
   const [todayDate, setTodayDate] = useState<string>('');
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [items, setItems] = useState<ScheduleItem[]>([]);
   const [diaries, setDiaries] = useState<Record<string, DailyDiary>>({});
+  const [healthData, setHealthData] = useState<HealthData>(DEFAULT_HEALTH_DATA);
+  const [healthChat, setHealthChat] = useState<HealthChatMessage[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
   const [apiKey, setApiKey] = useState<string>('');
   const [historyStack, setHistoryStack] = useState<ScheduleItem[][]>([]);
+  const [healthHistoryStack, setHealthHistoryStack] = useState<HealthData[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
   // Modals
@@ -62,15 +81,19 @@ export function SchedulePlannerApp() {
     end: '10:00',
   });
 
-  // Ref mirror for history stack so Toast undo action always reads latest stack
+  // Ref mirrors for history stacks so Toast undo callbacks always read latest state
   const historyRef = useRef<ScheduleItem[][]>([]);
   historyRef.current = historyStack;
+
+  const healthHistoryRef = useRef<HealthData[]>([]);
+  healthHistoryRef.current = healthHistoryStack;
 
   // Hydrate from localStorage on client mount
   useEffect(() => {
     const today = getTodayDateStr();
     const savedSchedule = loadFromStorage<ScheduleItem[]>(STORAGE_KEYS.SCHEDULE, []);
     const savedDiaries = loadDiaries();
+    const savedHealth = loadHealthData();
     const savedPrefs = loadPreferences();
     const savedKey = loadFromStorage<string>(STORAGE_KEYS.API_KEY, '');
 
@@ -85,6 +108,7 @@ export function SchedulePlannerApp() {
         : []
     );
     setDiaries(savedDiaries);
+    setHealthData(savedHealth);
     setPreferences(savedPrefs);
     setApiKey(typeof savedKey === 'string' ? savedKey : '');
     setHydrated(true);
@@ -101,6 +125,12 @@ export function SchedulePlannerApp() {
     if (!hydrated) return;
     saveToStorage(STORAGE_KEYS.DIARIES, diaries);
   }, [diaries, hydrated]);
+
+  // Persist health data
+  useEffect(() => {
+    if (!hydrated) return;
+    saveHealthData(healthData);
+  }, [healthData, hydrated]);
 
   // Persist preferences
   useEffect(() => {
@@ -125,7 +155,7 @@ export function SchedulePlannerApp() {
     [dayItems]
   );
 
-  const handleUndo = useCallback(() => {
+  const handleUndoSchedule = useCallback(() => {
     const stack = historyRef.current;
     if (stack.length === 0) return;
     const previousSnapshot = stack[stack.length - 1];
@@ -134,6 +164,17 @@ export function SchedulePlannerApp() {
     setHistoryStack(nextStack);
     setItems(previousSnapshot);
     toast.success('已撤销上一次 AI 排期变更');
+  }, []);
+
+  const handleUndoHealth = useCallback(() => {
+    const stack = healthHistoryRef.current;
+    if (stack.length === 0) return;
+    const prevSnapshot = stack[stack.length - 1];
+    const nextStack = stack.slice(0, -1);
+    healthHistoryRef.current = nextStack;
+    setHealthHistoryStack(nextStack);
+    setHealthData(prevSnapshot);
+    toast.success('已撤销上一次 AI 健康记录');
   }, []);
 
   const handleToggleStatus = useCallback((id: string) => {
@@ -207,12 +248,76 @@ export function SchedulePlannerApp() {
     []
   );
 
+  // Manual Health handlers
+  const handleUpdateHealthProfile = useCallback((profile: HealthProfile) => {
+    setHealthData((prev) => ({ ...prev, profile }));
+    toast.success('身体档案与目标已保存');
+  }, []);
+
+  const handleAddFood = useCallback((entry: Omit<FoodEntry, 'id'>) => {
+    setHealthData((prev) => ({
+      ...prev,
+      foods: [...prev.foods, { ...entry, id: generateId() }],
+    }));
+    toast.success('饮食已记录');
+  }, []);
+
+  const handleDeleteFood = useCallback((id: string) => {
+    setHealthData((prev) => ({
+      ...prev,
+      foods: prev.foods.filter((f) => f.id !== id),
+    }));
+  }, []);
+
+  const handleAddWorkout = useCallback((entry: Omit<WorkoutEntry, 'id'>) => {
+    setHealthData((prev) => ({
+      ...prev,
+      workouts: [...prev.workouts, { ...entry, id: generateId() }],
+    }));
+    toast.success('健身已记录');
+  }, []);
+
+  const handleDeleteWorkout = useCallback((id: string) => {
+    setHealthData((prev) => ({
+      ...prev,
+      workouts: prev.workouts.filter((w) => w.id !== id),
+    }));
+  }, []);
+
+  const handleSetWeight = useCallback((date: string, weightKg: number) => {
+    setHealthData((prev) => {
+      const nextWeights = prev.weights.filter((w) => w.date !== date);
+      nextWeights.push({ date, weightKg: Number(weightKg.toFixed(1)) });
+      nextWeights.sort((a, b) => a.date.localeCompare(b.date));
+      return { ...prev, weights: nextWeights };
+    });
+    toast.success(`已记录体重 ${weightKg.toFixed(1)} kg`);
+  }, []);
+
+  const handleApplySuggestedSchedule = useCallback(
+    (ops: AIScheduleOperation[]) => {
+      if (ops.length === 0) return;
+      const snapshot = items.map((it) => ({ ...it }));
+      setHistoryStack((prev) => [...prev.slice(-19), snapshot]);
+      setItems((prev) => applyOperations(prev, ops));
+      toast.success('训练计划已加入时间轴', {
+        duration: 8000,
+        action: {
+          label: '撤销',
+          onClick: () => handleUndoSchedule(),
+        },
+      });
+    },
+    [items, handleUndoSchedule]
+  );
+
   const handleExportData = useCallback(() => {
     const payload = {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       schedule: items,
       diaries,
+      health: healthData,
       preferences,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -225,7 +330,7 @@ export function SchedulePlannerApp() {
     a.click();
     URL.revokeObjectURL(url);
     toast.success('已导出本地备份文件');
-  }, [items, diaries, preferences]);
+  }, [items, diaries, healthData, preferences]);
 
   const handleImportData = useCallback((file: File) => {
     const reader = new FileReader();
@@ -243,6 +348,16 @@ export function SchedulePlannerApp() {
         if (parsed.diaries && typeof parsed.diaries === 'object') {
           setDiaries(parsed.diaries);
         }
+        if (parsed.health && typeof parsed.health === 'object') {
+          setHealthData({
+            ...DEFAULT_HEALTH_DATA,
+            ...parsed.health,
+            profile: {
+              ...DEFAULT_HEALTH_DATA.profile,
+              ...(parsed.health.profile ?? {}),
+            },
+          });
+        }
         if (parsed.preferences && typeof parsed.preferences === 'object') {
           setPreferences({
             ...DEFAULT_PREFERENCES,
@@ -257,7 +372,93 @@ export function SchedulePlannerApp() {
     reader.readAsText(file);
   }, []);
 
-  const handleAISubmit = useCallback(
+  const handleHealthSubmit = useCallback(
+    async (userInput: string): Promise<boolean> => {
+      setIsLoading(true);
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (apiKey.trim()) {
+          headers['x-deepseek-key'] = apiKey.trim();
+        }
+
+        const res = await fetch('/api/health', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            userInput,
+            currentTime: getLocalCurrentTimeLabel(),
+            selectedDate: selectedDate || getTodayDateStr(),
+            healthData,
+            preferences,
+            existingSchedule: items,
+            chatHistory: healthChat.slice(-6).map((m) => ({
+              role: m.role,
+              content: m.content,
+            })),
+          }),
+        });
+
+        const data = (await res.json().catch(() => null)) as
+          | (AIHealthResponse & { error?: string })
+          | null;
+
+        if (!res.ok || !data || data.error) {
+          const message = data?.error || `请求失败 (${res.status})`;
+          toast.error(message, {
+            action:
+              res.status === 401
+                ? { label: '去设置', onClick: () => setSettingsOpen(true) }
+                : undefined,
+          });
+          return false;
+        }
+
+        const hasMutations =
+          (data.foodOps?.length ?? 0) > 0 ||
+          (data.workoutOps?.length ?? 0) > 0 ||
+          (data.weightOps?.length ?? 0) > 0 ||
+          Boolean(data.profileChanges && Object.keys(data.profileChanges).length > 0);
+
+        if (hasMutations) {
+          const snapshot: HealthData = JSON.parse(JSON.stringify(healthData));
+          setHealthHistoryStack((prev) => [...prev.slice(-19), snapshot]);
+          setHealthData((prev) => applyHealthOperations(prev, data));
+          toast(data.reply, {
+            duration: 9000,
+            action: {
+              label: '撤销',
+              onClick: () => handleUndoHealth(),
+            },
+          });
+        } else {
+          toast.success('AI 教练已回复');
+        }
+
+        setHealthChat((prev) => [
+          ...prev.slice(-10),
+          { role: 'user', content: userInput },
+          {
+            role: 'assistant',
+            content: data.reply,
+            suggestedScheduleOps: data.suggestedScheduleOps,
+          },
+        ]);
+
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '网络异常，请检查连接后重试';
+        toast.error(`请求失败：${msg}`);
+        return false;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [apiKey, handleUndoHealth, healthChat, healthData, items, preferences, selectedDate]
+  );
+
+  const handleScheduleSubmit = useCallback(
     async (userInput: string): Promise<boolean> => {
       setIsLoading(true);
       try {
@@ -300,14 +501,12 @@ export function SchedulePlannerApp() {
         const ops = data.operations ?? [];
 
         if (ops.length > 0) {
-          // Push snapshot to history stack BEFORE applying AI operations
           const snapshot = items.map((it) => ({ ...it }));
           setHistoryStack((prev) => [...prev.slice(-19), snapshot]);
 
           const updated = applyOperations(items, ops);
           setItems(updated);
 
-          // Auto-switch date if AI scheduled items on a different day than currently viewed
           const affectedDates = new Set<string>();
           for (const op of ops) {
             if (op.action === 'add') affectedDates.add(op.item.date);
@@ -324,7 +523,7 @@ export function SchedulePlannerApp() {
             duration: 10000,
             action: {
               label: '撤销',
-              onClick: () => handleUndo(),
+              onClick: () => handleUndoSchedule(),
             },
           });
         } else {
@@ -340,8 +539,21 @@ export function SchedulePlannerApp() {
         setIsLoading(false);
       }
     },
-    [apiKey, handleUndo, items, preferences, selectedDate]
+    [apiKey, handleUndoSchedule, items, preferences, selectedDate]
   );
+
+  const handleUnifiedSubmit = useCallback(
+    async (text: string): Promise<boolean> => {
+      if (viewMode === 'health') {
+        return handleHealthSubmit(text);
+      }
+      return handleScheduleSubmit(text);
+    },
+    [viewMode, handleHealthSubmit, handleScheduleSubmit]
+  );
+
+  const canUndoCurrent =
+    viewMode === 'health' ? healthHistoryStack.length > 0 : historyStack.length > 0;
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -353,15 +565,15 @@ export function SchedulePlannerApp() {
         onSelectDate={setSelectedDate}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenAddModal={() => handleOpenAddModal()}
-        canUndo={historyStack.length > 0}
-        onUndo={handleUndo}
+        canUndo={canUndoCurrent}
+        onUndo={viewMode === 'health' ? handleUndoHealth : handleUndoSchedule}
         hasApiKey={Boolean(apiKey.trim())}
         dayItemCount={dayItems.length}
         dayDoneCount={dayDoneCount}
       />
 
       <main className="flex-1">
-        {viewMode === 'day' ? (
+        {viewMode === 'day' && (
           <>
             <DailyDiaryBox
               date={selectedDate}
@@ -387,7 +599,9 @@ export function SchedulePlannerApp() {
               onClickEmptySlot={handleOpenAddModal}
             />
           </>
-        ) : (
+        )}
+
+        {viewMode === 'month' && (
           <MonthView
             selectedDate={selectedDate}
             todayDate={todayDate}
@@ -401,12 +615,36 @@ export function SchedulePlannerApp() {
             onSelectItem={handleSelectItem}
           />
         )}
+
+        {viewMode === 'health' && (
+          <HealthView
+            selectedDate={selectedDate}
+            todayDate={todayDate}
+            healthData={healthData}
+            chatMessages={healthChat}
+            isLoading={isLoading}
+            onUpdateProfile={handleUpdateHealthProfile}
+            onAddFood={handleAddFood}
+            onDeleteFood={handleDeleteFood}
+            onAddWorkout={handleAddWorkout}
+            onDeleteWorkout={handleDeleteWorkout}
+            onSetWeight={handleSetWeight}
+            onQuickPrompt={(prompt) => void handleHealthSubmit(prompt)}
+            onApplySuggestedSchedule={handleApplySuggestedSchedule}
+            onClearChat={() => setHealthChat([])}
+          />
+        )}
       </main>
 
       <FloatingInputBar
+        mode={viewMode === 'health' ? 'health' : 'schedule'}
         isLoading={isLoading}
-        onSubmit={handleAISubmit}
-        showSuggestions={items.length === 0}
+        onSubmit={handleUnifiedSubmit}
+        showSuggestions={
+          viewMode === 'health'
+            ? healthData.foods.length === 0 && healthData.workouts.length === 0
+            : items.length === 0
+        }
       />
 
       <SettingsModal
