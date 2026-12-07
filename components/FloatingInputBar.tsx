@@ -53,7 +53,7 @@ export function FloatingInputBar({
   };
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 bg-gradient-to-t from-zinc-50 via-zinc-50/95 to-transparent px-3 pt-6 pb-3 sm:px-6 sm:pb-5">
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 bg-gradient-to-t from-zinc-50 via-zinc-50/95 to-transparent px-3 pt-6 pb-16 sm:px-6 sm:pb-16">
       <div className="pointer-events-auto mx-auto max-w-2xl">
         {/* Subtle example chips when schedule is empty */}
         {showSuggestions && !value && !isLoading && (

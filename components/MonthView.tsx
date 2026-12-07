@@ -98,7 +98,7 @@ export function MonthView({
   const selectedMood = DIARY_MOODS.find((m) => m.id === selectedDiary?.mood);
 
   return (
-    <div className="mx-auto w-full max-w-4xl px-2 pt-3 pb-36 sm:px-6 sm:pt-4">
+    <div className="mx-auto w-full max-w-4xl px-2 pt-3 pb-48 sm:px-6 sm:pt-4">
       {/* Month Header & Stats */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
         <div className="flex items-center gap-2">

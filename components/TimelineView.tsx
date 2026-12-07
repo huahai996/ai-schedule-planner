@@ -72,7 +72,7 @@ export function TimelineView({
   const totalHeightPx = 24 * HOUR_HEIGHT;
 
   return (
-    <div className="mx-auto w-full max-w-4xl px-2 pt-3 pb-36 sm:px-6 sm:pt-4">
+    <div className="mx-auto w-full max-w-4xl px-2 pt-3 pb-48 sm:px-6 sm:pt-4">
       {/* Category Legend & Quick Summary */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
         <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
