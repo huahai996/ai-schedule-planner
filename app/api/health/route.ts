@@ -18,6 +18,14 @@ const TaskCategorySchema = z.enum([
   'entertainment',
 ]);
 
+const optionalPositiveNum = z
+  .union([z.coerce.number().min(0), z.null(), z.undefined()])
+  .transform((v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined));
+
+const optionalStr = z
+  .union([z.string(), z.null(), z.undefined()])
+  .transform((v) => (typeof v === 'string' && v.trim() ? v.trim() : undefined));
+
 const RequestSchema = z.object({
   userInput: z.string().trim().min(1),
   currentTime: z.string().min(1),
@@ -59,11 +67,11 @@ const FoodOpSchema = z.discriminatedUnion('action', [
       date: DateStringSchema,
       mealType: MealTypeSchema,
       name: z.string().min(1),
-      calories: z.number().min(0),
-      proteinG: z.number().min(0).optional(),
-      carbsG: z.number().min(0).optional(),
-      fatG: z.number().min(0).optional(),
-      notes: z.string().optional(),
+      calories: z.coerce.number().min(0),
+      proteinG: optionalPositiveNum,
+      carbsG: optionalPositiveNum,
+      fatG: optionalPositiveNum,
+      notes: optionalStr,
     }),
   }),
   z.object({
@@ -78,9 +86,9 @@ const WorkoutOpSchema = z.discriminatedUnion('action', [
     item: z.object({
       date: DateStringSchema,
       name: z.string().min(1),
-      durationMinutes: z.number().min(1),
-      caloriesBurned: z.number().min(0),
-      notes: z.string().optional(),
+      durationMinutes: z.coerce.number().min(1),
+      caloriesBurned: z.coerce.number().min(0),
+      notes: optionalStr,
     }),
   }),
   z.object({
@@ -92,8 +100,8 @@ const WorkoutOpSchema = z.discriminatedUnion('action', [
 const WeightOpSchema = z.object({
   action: z.literal('set'),
   date: DateStringSchema,
-  weightKg: z.number().min(20).max(300),
-  notes: z.string().optional(),
+  weightKg: z.coerce.number().min(20).max(300),
+  notes: optionalStr,
 });
 
 const SuggestedScheduleOpSchema = z.object({
@@ -104,53 +112,190 @@ const SuggestedScheduleOpSchema = z.object({
     startTime: TimeStringSchema,
     endTime: TimeStringSchema,
     category: TaskCategorySchema,
-    isFixed: z.boolean(),
+    isFixed: z.boolean().default(false),
     status: z.enum(['todo', 'done']).optional(),
     isUnplanned: z.boolean().optional(),
-    notes: z.string().optional(),
+    notes: optionalStr,
   }),
 });
 
+const ProfileChangesSchema = z
+  .object({
+    gender: z.enum(['male', 'female']).nullish().transform((v) => v ?? undefined),
+    age: z.coerce.number().min(10).max(120).nullish().transform((v) => v ?? undefined),
+    heightCm: z.coerce
+      .number()
+      .min(100)
+      .max(240)
+      .nullish()
+      .transform((v) => v ?? undefined),
+    initialWeightKg: z.coerce
+      .number()
+      .min(20)
+      .max(300)
+      .nullish()
+      .transform((v) => v ?? undefined),
+    targetWeightKg: z.coerce
+      .number()
+      .min(20)
+      .max(300)
+      .nullish()
+      .transform((v) => v ?? undefined),
+    targetDate: z.string().nullish().transform((v) => v ?? undefined),
+    activityLevel: z
+      .enum(['sedentary', 'light', 'moderate', 'active'])
+      .nullish()
+      .transform((v) => v ?? undefined),
+  })
+  .nullish()
+  .transform((v) => v ?? undefined);
+
 const AIHealthResponseSchema = z.object({
   reply: z.string().min(1),
-  foodOps: z.array(FoodOpSchema).optional().default([]),
-  workoutOps: z.array(WorkoutOpSchema).optional().default([]),
-  weightOps: z.array(WeightOpSchema).optional().default([]),
-  profileChanges: z
-    .object({
-      gender: z.enum(['male', 'female']).optional(),
-      age: z.number().min(10).max(120).optional(),
-      heightCm: z.number().min(100).max(240).optional(),
-      initialWeightKg: z.number().min(20).max(300).optional(),
-      targetWeightKg: z.number().min(20).max(300).optional(),
-      targetDate: z.string().optional(),
-      activityLevel: z.enum(['sedentary', 'light', 'moderate', 'active']).optional(),
-    })
-    .optional(),
-  suggestedScheduleOps: z.array(SuggestedScheduleOpSchema).optional().default([]),
+  foodOps: z.array(FoodOpSchema).nullish().transform((v) => v ?? []),
+  workoutOps: z.array(WorkoutOpSchema).nullish().transform((v) => v ?? []),
+  weightOps: z.array(WeightOpSchema).nullish().transform((v) => v ?? []),
+  profileChanges: ProfileChangesSchema,
+  suggestedScheduleOps: z
+    .array(z.any())
+    .nullish()
+    .transform((arr) => {
+      if (!Array.isArray(arr)) return [];
+      const valid = [];
+      for (const entry of arr) {
+        const parsed = SuggestedScheduleOpSchema.safeParse(entry);
+        if (
+          parsed.success &&
+          isValidTimeRange(parsed.data.item.startTime, parsed.data.item.endTime)
+        ) {
+          valid.push(parsed.data);
+        }
+      }
+      return valid;
+    }),
 });
+
+/**
+ * Normalizes minor LLM field-name variations (e.g. duration -> durationMinutes,
+ * calories -> caloriesBurned, missing date -> selectedDate) before Zod validation.
+ */
+function normalizeRawHealthJson(raw: unknown, selectedDate: string): unknown {
+  if (!raw || typeof raw !== 'object') return raw;
+  const obj = { ...(raw as Record<string, unknown>) };
+
+  if (Array.isArray(obj.foodOps)) {
+    obj.foodOps = obj.foodOps.map((op) => {
+      if (!op || typeof op !== 'object') return op;
+      const o = { ...(op as Record<string, unknown>) };
+      if (o.action === 'delete') return o;
+      const itemSrc =
+        o.item && typeof o.item === 'object'
+          ? { ...(o.item as Record<string, unknown>) }
+          : { ...o };
+      const mealRaw = String(itemSrc.mealType ?? 'snack').toLowerCase();
+      const mealType = ['breakfast', 'lunch', 'dinner', 'snack'].includes(mealRaw)
+        ? mealRaw
+        : 'snack';
+      return {
+        action: 'add',
+        item: {
+          date:
+            typeof itemSrc.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(itemSrc.date)
+              ? itemSrc.date
+              : selectedDate,
+          mealType,
+          name: itemSrc.name ?? itemSrc.title ?? '食物',
+          calories: itemSrc.calories ?? itemSrc.kcal ?? 0,
+          proteinG: itemSrc.proteinG ?? itemSrc.protein,
+          carbsG: itemSrc.carbsG ?? itemSrc.carbs,
+          fatG: itemSrc.fatG ?? itemSrc.fat,
+          notes: itemSrc.notes,
+        },
+      };
+    });
+  }
+
+  if (Array.isArray(obj.workoutOps)) {
+    obj.workoutOps = obj.workoutOps.map((op) => {
+      if (!op || typeof op !== 'object') return op;
+      const o = { ...(op as Record<string, unknown>) };
+      if (o.action === 'delete') return o;
+      const itemSrc =
+        o.item && typeof o.item === 'object'
+          ? { ...(o.item as Record<string, unknown>) }
+          : { ...o };
+      const rawDur =
+        itemSrc.durationMinutes ?? itemSrc.duration ?? itemSrc.minutes ?? 30;
+      const durationMinutes = Math.max(1, Number(rawDur) || 30);
+      const rawBurn =
+        itemSrc.caloriesBurned ?? itemSrc.calories ?? itemSrc.burned ?? itemSrc.kcal ?? 0;
+      return {
+        action: 'add',
+        item: {
+          date:
+            typeof itemSrc.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(itemSrc.date)
+              ? itemSrc.date
+              : selectedDate,
+          name: itemSrc.name ?? itemSrc.title ?? itemSrc.type ?? '锻炼',
+          durationMinutes,
+          caloriesBurned: Math.max(0, Number(rawBurn) || 0),
+          notes: itemSrc.notes,
+        },
+      };
+    });
+  }
+
+  if (Array.isArray(obj.weightOps)) {
+    obj.weightOps = obj.weightOps.map((op) => {
+      if (!op || typeof op !== 'object') return op;
+      const o = { ...(op as Record<string, unknown>) };
+      const src =
+        o.item && typeof o.item === 'object'
+          ? { ...(o.item as Record<string, unknown>) }
+          : o;
+      return {
+        action: 'set',
+        date:
+          typeof src.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(src.date)
+            ? src.date
+            : selectedDate,
+        weightKg: src.weightKg ?? src.weight,
+        notes: src.notes,
+      };
+    });
+  }
+
+  return obj;
+}
 
 function buildHealthSystemPrompt(selectedDate: string): string {
   return `你是一位专业、温和、注重科学循证的 AI 营养师与私人健身教练，集成在 Tempo 个人日程与健康应用中。
 
-你的核心能力：
-1. 【饮食热量录入】当用户描述吃了什么（如“中午吃了一碗牛肉面和一个卤蛋”），请拆解并科学估算每项食物的热量（kcal）与大致蛋白质/碳水/脂肪（克），放入 \`foodOps\`（默认日期为当前选中日期 \`${selectedDate}\`，除非用户指明“昨天/今天”等其他日期）。\`mealType\` 只能是 \`"breakfast" | "lunch" | "dinner" | "snack"\`。
-2. 【健身记录录入】当用户描述已完成或刚做完的运动（如“晚上慢跑 5 公里 35 分钟”“做了 40 分钟胸背力量训练”），结合用户体重科学估算消耗热量（kcal），放入 \`workoutOps\`。
-3. 【体重记录与目标更新】
-   - 当用户报体重（如“今早空腹 63.4kg”），放入 \`weightOps\`（\`action: "set"\`）。
-   - 当用户要修改身高、年龄、性别、活动量、目标体重或目标日期，放入 \`profileChanges\`。
-4. 【智能体重管理分析】当用户询问减脂/增肌进度、热量缺口是否合理、体重停滞原因时，结合 \`healthData\`（近期体重趋势、当日摄入与消耗、目标体重与目标日期）给出简洁、具体、可执行的科学建议。
-5. 【商讨每日训练计划 & 一键排入时间轴】当用户和你讨论/制定训练计划（如“帮我安排一下今天的减脂训练”“膝盖有点酸，换个上肢训练”）时：
-   - 在 \`reply\` 中给出清晰的训练方案（热身、主项动作/组数/时长、拉伸、预估消耗）；
-   - 同时如果方案明确，可顺手在 \`suggestedScheduleOps\` 里生成 1 条 \`category: "exercise"\` 的日程建议（避开 \`existingSchedule\` 中的固定日程，尊重作息时间），方便用户在界面上一键加入时间轴！
+你的核心能力与严格字段规范：
+1. 【饮食热量录入 -> \`foodOps\`】
+   - 每条新增格式：\`{ "action": "add", "item": { "date": "YYYY-MM-DD", "mealType": "breakfast|lunch|dinner|snack", "name": "食物名", "calories": 数字, "proteinG": 数字, "carbsG": 数字, "fatG": 数字, "notes": "可选" } }\`
+   - 删除格式：\`{ "action": "delete", "id": "已有记录id" }\`
+   - 默认 \`date\` 为 \`${selectedDate}\`（除非用户指明其他日期）。
+2. 【健身记录录入 -> \`workoutOps\`】
+   - 当用户描述已完成或刚做完的运动（如“晚上慢跑 5 公里 35 分钟”“做了 40 分钟卧推和引体向上”“跳绳 1000 个”），结合用户体重科学估算消耗热量（kcal）；若用户未说时长，请根据常识合理估算一个正整数分钟数（至少 1）。
+   - 每条新增必须严格使用以下字段名：
+     \`{ "action": "add", "item": { "date": "YYYY-MM-DD", "name": "训练名称", "durationMinutes": 正整数分钟数, "caloriesBurned": 消耗千卡数, "notes": "可选细节如组数/配速" } }\`
+   - 删除格式：\`{ "action": "delete", "id": "已有记录id" }\`
+3. 【体重记录与目标更新 -> \`weightOps\` / \`profileChanges\`】
+   - 体重记录格式：\`{ "action": "set", "date": "YYYY-MM-DD", "weightKg": 体重公斤数, "notes": "可选" }\`
+   - 档案/目标修改放入 \`profileChanges\`（如 \`{ "targetWeightKg": 58, "targetDate": "2027-03-01" }\`）。
+4. 【智能体重管理分析】结合 \`healthData\`（近期体重趋势、当日摄入与消耗、目标体重与目标日期）给出简洁、具体、可执行的科学建议。
+5. 【商讨每日训练计划 & 一键排入时间轴 -> \`suggestedScheduleOps\`】
+   - 商讨训练计划时，在 \`reply\` 中给出清晰训练方案；若时间合适，可在 \`suggestedScheduleOps\` 里附上 1 条日程建议：
+     \`{ "action": "add", "item": { "title": "训练标题", "date": "${selectedDate}", "startTime": "HH:mm", "endTime": "HH:mm", "category": "exercise", "isFixed": false, "notes": "训练要点" } }\`
 
 重要规则：
-- 仅输出合法 JSON 对象，不要输出 Markdown 代码块或任何额外解释。
-- 如果用户只是聊天分析或商讨方案，没有发生实际饮食/运动/体重记录，对应的 \`foodOps\` / \`workoutOps\` / \`weightOps\` 返回空数组 \`[]\` 即可。
+- 仅输出合法 JSON 对象，不要包含 Markdown 代码块或任何额外文字。
+- 没有涉及的操作数组返回 \`[]\`，不要省略字段。
 
-JSON 输出示例：
+完整 JSON 输出示例：
 {
-  "reply": "已记录午餐：红烧牛肉面（约 620 kcal）和卤蛋（约 75 kcal），共摄入 695 kcal。蛋白质不错，晚餐建议多补充绿叶蔬菜和清淡蛋白。",
+  "reply": "已为你记录今晚 35 分钟慢跑（约消耗 320 kcal）和 20 分钟核心力量训练（约消耗 110 kcal），今天运动共消耗 430 kcal，记得做好拉伸和补水！",
   "foodOps": [
     {
       "action": "add",
@@ -165,8 +310,25 @@ JSON 输出示例：
       }
     }
   ],
-  "workoutOps": [],
-  "weightOps": [],
+  "workoutOps": [
+    {
+      "action": "add",
+      "item": {
+        "date": "${selectedDate}",
+        "name": "慢跑 5 公里",
+        "durationMinutes": 35,
+        "caloriesBurned": 320,
+        "notes": "有氧燃脂"
+      }
+    }
+  ],
+  "weightOps": [
+    {
+      "action": "set",
+      "date": "${selectedDate}",
+      "weightKg": 63.5
+    }
+  ],
   "suggestedScheduleOps": []
 }`;
 }
@@ -215,7 +377,6 @@ export async function POST(request: NextRequest) {
       baseURL: 'https://api.deepseek.com',
     });
 
-    // Keep context concise: selectedDate foods/workouts + last 14 weight entries + selectedDate schedule
     const dayFoods = healthData.foods.filter((f) => f.date === selectedDate);
     const dayWorkouts = healthData.workouts.filter((w) => w.date === selectedDate);
     const recentWeights = [...healthData.weights]
@@ -245,7 +406,7 @@ export async function POST(request: NextRequest) {
 
     const completion = await client.chat.completions.create({
       model: 'deepseek-chat',
-      temperature: 0.3,
+      temperature: 0.25,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: buildHealthSystemPrompt(selectedDate) },
@@ -275,7 +436,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const validated = AIHealthResponseSchema.safeParse(rawJson);
+    const normalizedJson = normalizeRawHealthJson(rawJson, selectedDate);
+    const validated = AIHealthResponseSchema.safeParse(normalizedJson);
     if (!validated.success) {
       return NextResponse.json(
         {
@@ -286,17 +448,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const validScheduleOps = validated.data.suggestedScheduleOps.filter((op) =>
-      isValidTimeRange(op.item.startTime, op.item.endTime)
-    );
-
     const result: AIHealthResponse = {
       reply: validated.data.reply,
       foodOps: validated.data.foodOps,
       workoutOps: validated.data.workoutOps,
       weightOps: validated.data.weightOps,
       profileChanges: validated.data.profileChanges,
-      suggestedScheduleOps: validScheduleOps,
+      suggestedScheduleOps: validated.data.suggestedScheduleOps,
     };
 
     return NextResponse.json(result);
